@@ -26,6 +26,27 @@ Cutting the PlutoSky R2's CPU and interrupt load for IQ streaming. Contents:
 - **Scheduling**: piiod never runs its RX threads at real-time priority. RESULTS.md step 6 explains why: a CPU-bound
   RT thread on the DMA-IRQ core stalls the RX DMA. TX threads use SCHED_FIFO 20.
 
+### Control socket
+
+For swapping the PL bitstream, the PL-side drivers (AXI DMAs, `cf_axi_adc`, `cf_axi_dds`) get unbound and rebound.
+That kills every open `/dev/iio:deviceN` fd and block mapping, and the device numbers can change. piiod listens on
+a Unix socket (`-C PATH`, default `/run/piiod.ctl`, mode 0600, `-C none` to disable) so a manager can ask it to let go
+first. One command per line, one reply line:
+
+| command | reply |
+|---|---|
+| `quiesce` | `ok quiesced` once no buffer, fd, mapping or libiio context is held; `err <why>` after 3 s (it stays quiesced) |
+| `resume` | `ok resumed <ndevices>` with a fresh context, or `err <why>` |
+| `status` | `state=running\|quiesced clients=N buffers=N ctx_gen=N` |
+
+- While quiesced, OPEN and STREAM answer `-EBUSY`, and everything else a compat client sends answers `-ENODEV`.
+- Open buffers end: a streaming READBUF or WRITEBUF gets `-ENODEV`, fast streams are closed. Compat connections stay up,
+  but a session that had a buffer open has lost it and gets `-EBADF` until it OPENs again after `resume`.
+- Without a control client nothing changes on the data path (one relaxed atomic load per block).
+- A client that stopped reading holds its buffer until its socket is shut down, 1 s into the quiesce.
+
+    echo quiesce | socat - UNIX-CONNECT:/run/piiod.ctl
+
 Build (WSL, `armv7-unknown-linux-gnueabihf`, links only the board's glibc):
 
     wsl -d Ubuntu-22.04 -- bash tools/build_rust.sh        # -> out/piiod (about 500 KB, stripped)
