@@ -7,6 +7,13 @@
 use std::fs;
 use std::io;
 use std::os::fd::RawFd;
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+
+/// Bumped by `quiesce` (ctl.rs). A BlockBuf opened under an older value must not be used again: `dequeue` fails
+/// with ENODEV, which is how every streaming loop learns it has to let go. One relaxed load per block.
+pub static EPOCH: AtomicU64 = AtomicU64::new(0);
+/// An eventfd that is readable for as long as piiod is quiesced, so a thread blocked in `dequeue` wakes at once.
+pub static STOP_FD: AtomicI32 = AtomicI32::new(-1);
 
 const fn iowr(nr: u32, size: u32) -> libc::c_ulong {
     ((3u32 << 30) | (size << 16) | ((b'i' as u32) << 8) | nr) as libc::c_ulong
@@ -60,6 +67,7 @@ pub struct BlockBuf {
     pub blocks: Vec<Block>,
     pub addrs: Vec<*mut u8>,
     pub block_bytes: usize,
+    pub epoch: u64, // EPOCH when the caller's lease was taken (ctl::Lease::epoch); set by the caller after open
 }
 unsafe impl Send for BlockBuf {}
 // dequeue/enqueue are ioctls the kernel serializes; the block table is not modified after open
@@ -100,6 +108,7 @@ impl BlockBuf {
         }
         let mut bb = BlockBuf {
             fd, dir, blocks: vec![], addrs: vec![], block_bytes: samples * sample_size,
+            epoch: EPOCH.load(Ordering::Relaxed),
         };
         // disable first, then enable, like libiio
         for (f, on) in en_files.iter().filter(|(_, on)| !on).chain(en_files.iter().filter(|(_, on)| *on)) {
@@ -138,6 +147,9 @@ impl BlockBuf {
     /// `cancel` is an extra fd that aborts the wait when readable (the client socket hanging up).
     pub fn dequeue(&self, timeout_ms: i32, cancel: Option<RawFd>) -> io::Result<Block> {
         loop {
+            if EPOCH.load(Ordering::Relaxed) != self.epoch {
+                return Err(io::Error::from_raw_os_error(libc::ENODEV));
+            }
             let mut b = Block::default();
             match ioctl(self.fd, BLOCK_DEQUEUE, &mut b as *mut _ as *mut _) {
                 Ok(()) => return Ok(b),
@@ -147,8 +159,9 @@ impl BlockBuf {
             let mut p = [
                 libc::pollfd { fd: self.fd, events: libc::POLLIN | libc::POLLOUT, revents: 0 },
                 libc::pollfd { fd: cancel.unwrap_or(-1), events: libc::POLLRDHUP, revents: 0 },
+                libc::pollfd { fd: STOP_FD.load(Ordering::Relaxed), events: libc::POLLIN, revents: 0 },
             ];
-            let r = unsafe { libc::poll(p.as_mut_ptr(), if cancel.is_some() { 2 } else { 1 }, timeout_ms) };
+            let r = unsafe { libc::poll(p.as_mut_ptr(), 3, timeout_ms) };
             if r == 0 {
                 return Err(io::Error::from_raw_os_error(libc::ETIMEDOUT));
             }
@@ -158,6 +171,9 @@ impl BlockBuf {
                     continue;
                 }
                 return Err(e);
+            }
+            if p[2].revents != 0 {
+                return Err(io::Error::from_raw_os_error(libc::ENODEV));
             }
             if p[1].revents & (libc::POLLRDHUP | libc::POLLHUP | libc::POLLERR) != 0 {
                 return Err(io::Error::from_raw_os_error(libc::ECONNRESET));

@@ -22,11 +22,13 @@
 //! Closing the TCP connection stops the stream.
 use crate::blockbuf::BlockBuf;
 use crate::compat::write_all_v;
+use crate::ctl::Hub;
 use crate::libiio::{ChanInfo, Iio, sample_size, test_bit};
 use std::ffi::c_void;
 use std::io::{self, Read};
 use std::net::{SocketAddr, TcpStream};
 use std::os::fd::AsRawFd;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub const MAGIC: u32 = u32::from_le_bytes(*b"PIQ1");
@@ -75,7 +77,7 @@ impl Xrun {
     }
 }
 
-pub fn session(iio: &Iio, shared: &crate::compat::Shared, id: u64, mut sock: TcpStream) {
+pub fn session(hub: &'static Hub, id: u64, mut sock: TcpStream) {
     let _ = sock.set_nodelay(true);
     let mut line = Vec::new();
     let mut b = [0u8; 1];
@@ -89,14 +91,17 @@ pub fn session(iio: &Iio, shared: &crate::compat::Shared, id: u64, mut sock: Tcp
         }
     }
     let line = String::from_utf8_lossy(&line).trim().to_string();
-    let r = start(iio, shared, id, &mut sock, &line);
+    let r = match hub.iio() {
+        Some(iio) => start(hub, iio, id, &mut sock, &line),
+        None => Err(io::Error::from_raw_os_error(libc::EBUSY)), // quiesced
+    };
     if let Err(e) = r {
         let v = -(e.raw_os_error().unwrap_or(libc::EIO) as i64);
         let _ = write_all_v(sock.as_raw_fd(), &[format!("{v}\n").as_bytes()]);
     }
 }
 
-fn start(iio: &Iio, shared: &crate::compat::Shared, id: u64, sock: &mut TcpStream, line: &str) -> io::Result<()> {
+fn start(hub: &'static Hub, iio: Arc<Iio>, id: u64, sock: &mut TcpStream, line: &str) -> io::Result<()> {
     let einval = || io::Error::from_raw_os_error(libc::EINVAL);
     let t: Vec<&str> = line.split_whitespace().collect();
     if t.len() < 4 || t[0] != "STREAM" {
@@ -140,8 +145,9 @@ fn start(iio: &Iio, shared: &crate::compat::Shared, id: u64, sock: &mut TcpStrea
         blocks = crate::default_blocks(samples * ss);
     }
     let devid = iio.dev_id(d);
+    let lease = hub.lease(sock.as_raw_fd())?;
     {
-        let mut busy = shared.busy.lock().unwrap();
+        let mut busy = hub.shared.busy.lock().unwrap();
         if busy.contains_key(&devid) {
             return Err(io::Error::from_raw_os_error(libc::EBUSY));
         }
@@ -153,21 +159,24 @@ fn start(iio: &Iio, shared: &crate::compat::Shared, id: u64, sock: &mut TcpStrea
             self.0.busy.lock().unwrap().remove(&self.1);
         }
     }
-    let _rel = Release(shared, devid.clone());
+    let _rel = Release(&hub.shared, devid.clone());
     let en: Vec<(String, bool)> = scan
         .iter()
         .map(|c| (format!("{}_{}_en", if c.output { "out" } else { "in" }, c.id), test_bit(&m, c.number)))
         .collect();
     let xrun = Xrun::new(&devid, &iio.dev_name(d), output);
+    drop(iio); // the stream below may run for hours; quiesce must be able to destroy the context
     let status = Duration::from_millis(status_ms.max(10));
     if output {
         // TX: don't pre-queue zero blocks; the DMA starts with the client's first block
         let mut buf = BlockBuf::open_tx_empty(&devid, &en, samples, ss, blocks)?;
+        buf.epoch = lease.epoch;
         crate::tx_thread_rt();
         write_all_v(sock.as_raw_fd(), &[format!("{ss}\n").as_bytes()])?;
         tx_loop(&mut buf, sock, &xrun, status, ss)
     } else {
-        let buf = BlockBuf::open(&devid, &en, samples, ss, blocks, false, false)?;
+        let mut buf = BlockBuf::open(&devid, &en, samples, ss, blocks, false, false)?;
+        buf.epoch = lease.epoch;
         let _ = xrun.take(); // stale flag from before the stream
         write_all_v(sock.as_raw_fd(), &[format!("{ss}\n").as_bytes()])?;
         match udp {
