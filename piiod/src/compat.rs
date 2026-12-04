@@ -14,7 +14,8 @@
 //!   * the client's thread does the I/O itself (iiod hands every buffer to a separate R/W thread and back), and the
 //!     reply header + mask + data go out in one writev.
 //!   * TIMEOUT is per client (in iiod it changes the shared context for everyone).
-use crate::blockbuf::BlockBuf;
+use crate::blockbuf::{BlockBuf, EPOCH, STOP_FD};
+use crate::ctl::{Hub, Lease};
 use crate::libiio::{ChanInfo, Dev, Iio, sample_size, test_bit};
 use std::collections::HashMap;
 use std::ffi::{CString, c_char, c_void};
@@ -22,6 +23,7 @@ use std::io::{self, Read};
 use std::net::TcpStream;
 use std::os::fd::AsRawFd;
 use std::sync::Mutex;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// Device state shared by all clients: who holds the buffer, and the SET BUFFERS_COUNT value.
@@ -38,11 +40,12 @@ struct Opened {
     cyclic: bool,
     cyclic_pushed: bool,
     buf: BlockBuf,
+    _lease: Lease, // after `buf`: dropped once the fd is closed
 }
 
-pub struct Session<'a> {
-    iio: &'a Iio,
-    shared: &'a Shared,
+pub struct Session {
+    hub: &'static Hub,
+    epoch: u64, // EPOCH this session last saw; a change means quiesce closed its buffers
     id: u64,
     sock: TcpStream,
     inbuf: Vec<u8>,
@@ -58,16 +61,38 @@ fn neg(e: &io::Error) -> i64 {
     -(e.raw_os_error().unwrap_or(libc::EIO) as i64)
 }
 
-impl<'a> Session<'a> {
-    pub fn new(iio: &'a Iio, shared: &'a Shared, id: u64, sock: TcpStream) -> Self {
+impl Session {
+    pub fn new(hub: &'static Hub, id: u64, sock: TcpStream) -> Self {
         Session {
-            iio, shared, id, sock, inbuf: Vec::with_capacity(4096), inpos: 0, out: Vec::with_capacity(4096),
+            hub, epoch: EPOCH.load(Ordering::Relaxed), id, sock, inbuf: Vec::with_capacity(4096), inpos: 0, out: Vec::with_capacity(4096),
             timeout_ms: 1000, opened: HashMap::new(),
         }
     }
 
     // ---------- input ----------
+    /// quiesce ended this session's buffers: drop them (the client finds out on its next buffer command)
+    fn sync(&mut self) {
+        let e = EPOCH.load(Ordering::Relaxed);
+        if e != self.epoch {
+            self.close_all();
+            self.epoch = e;
+        }
+    }
+    /// While buffers are open the session may sit idle in the socket read; also wake for quiesce so it lets go of them.
+    fn wait_input(&mut self) {
+        while !self.opened.is_empty() {
+            let mut p = [
+                libc::pollfd { fd: self.sock.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: STOP_FD.load(Ordering::Relaxed), events: libc::POLLIN, revents: 0 },
+            ];
+            if unsafe { libc::poll(p.as_mut_ptr(), 2, -1) } > 0 && p[0].revents != 0 {
+                return;
+            }
+            self.sync();
+        }
+    }
     fn fill(&mut self) -> io::Result<usize> {
+        self.wait_input();
         if self.inpos > 0 && self.inpos == self.inbuf.len() {
             self.inbuf.clear();
             self.inpos = 0;
@@ -156,7 +181,7 @@ impl<'a> Session<'a> {
     }
     fn close(&mut self, devid: &str) -> bool {
         if self.opened.remove(devid).is_some() {
-            let mut b = self.shared.busy.lock().unwrap();
+            let mut b = self.hub.shared.busy.lock().unwrap();
             if b.get(devid) == Some(&self.id) {
                 b.remove(devid);
             }
@@ -174,7 +199,9 @@ impl<'a> Session<'a> {
         }
         let kw = |s: &str, k: &str| s == k || s == k.to_ascii_lowercase();
         let c = t[0];
-        let iio = self.iio;
+        self.sync();
+        let Some(arc) = self.hub.iio() else { return self.no_context(&t) };
+        let iio: &Iio = &arc;
         match () {
             _ if kw(c, "EXIT") && t.len() == 1 => return Ok(false),
             _ if kw(c, "VERSION") && t.len() == 1 => {
@@ -197,7 +224,7 @@ impl<'a> Session<'a> {
                 self.val(0);
             }
             _ if kw(c, "OPEN") && (t.len() == 4 || (t.len() == 5 && kw(t[4], "CYCLIC"))) => {
-                let r = self.open(t[1], t[2].parse().unwrap_or(0), t[3], t.len() == 5);
+                let r = self.open(iio, t[1], t[2].parse().unwrap_or(0), t[3], t.len() == 5);
                 self.val(r);
             }
             _ if kw(c, "CLOSE") && t.len() == 2 => {
@@ -205,10 +232,21 @@ impl<'a> Session<'a> {
                 let r = if d.is_null() { -(libc::ENODEV as i64) } else if self.close(&iio.dev_id(d)) { 0 } else { -(libc::ENXIO as i64) };
                 self.val(r);
             }
-            _ if kw(c, "READBUF") && t.len() == 3 => return self.readbuf(t[1], t[2].parse().unwrap_or(0)).map(|_| true),
-            _ if kw(c, "WRITEBUF") && t.len() == 3 => return self.writebuf(t[1], t[2].parse().unwrap_or(0)).map(|_| true),
-            _ if kw(c, "READ") && t.len() >= 2 => self.read_attr(&t[1..])?,
-            _ if kw(c, "WRITE") && t.len() >= 3 => self.write_attr(&t[1..])?,
+            // the buffer loops outlast a command; don't pin the context for them
+            _ if kw(c, "READBUF") && t.len() == 3 => {
+                let n = t[2].parse().unwrap_or(0);
+                let tg = self.rw_target(iio, t[1], n, false);
+                drop(arc);
+                return self.readbuf(tg, n).map(|_| true);
+            }
+            _ if kw(c, "WRITEBUF") && t.len() == 3 => {
+                let n = t[2].parse().unwrap_or(0);
+                let tg = self.rw_target(iio, t[1], n, true);
+                drop(arc);
+                return self.writebuf(tg, n).map(|_| true);
+            }
+            _ if kw(c, "READ") && t.len() >= 2 => self.read_attr(iio, &t[1..])?,
+            _ if kw(c, "WRITE") && t.len() >= 3 => self.write_attr(iio, &t[1..])?,
             _ if kw(c, "GETTRIG") && t.len() == 2 => {
                 let d = iio.find_dev(t[1]);
                 if d.is_null() {
@@ -246,8 +284,8 @@ impl<'a> Session<'a> {
                         let id = iio.dev_id(d);
                         let mut r = -(libc::EBUSY as i64);
                         for _ in 0..500 {
-                            if !self.shared.busy.lock().unwrap().contains_key(&id) {
-                                self.shared.kbufs.lock().unwrap().insert(id.clone(), n as u32);
+                            if !self.hub.shared.busy.lock().unwrap().contains_key(&id) {
+                                self.hub.shared.kbufs.lock().unwrap().insert(id.clone(), n as u32);
                                 r = 0;
                                 break;
                             }
@@ -264,8 +302,27 @@ impl<'a> Session<'a> {
         Ok(true)
     }
 
-    fn open(&mut self, word: &str, samples: usize, mask: &str, cyclic: bool) -> i64 {
-        let iio = self.iio;
+    /// Quiesced: there is no context to answer from. OPEN is busy rather than gone, and a WRITE's payload is still
+    /// consumed so the stream stays in step.
+    fn no_context(&mut self, t: &[&str]) -> io::Result<bool> {
+        let kw = |s: &str, k: &str| s == k || s == k.to_ascii_lowercase();
+        if kw(t[0], "EXIT") {
+            return Ok(false);
+        }
+        if kw(t[0], "WRITE") && t.len() >= 3 {
+            let mut left: usize = t[t.len() - 1].parse().unwrap_or(0);
+            let mut sink = [0u8; 4096];
+            while left > 0 {
+                let k = left.min(sink.len());
+                self.read_exact(&mut sink[..k])?;
+                left -= k;
+            }
+        }
+        self.val(-(if kw(t[0], "OPEN") { libc::EBUSY } else { libc::ENODEV } as i64));
+        Ok(true)
+    }
+
+    fn open(&mut self, iio: &Iio, word: &str, samples: usize, mask: &str, cyclic: bool) -> i64 {
         let d = iio.find_dev(word);
         if d.is_null() {
             return -(libc::ENODEV as i64);
@@ -293,8 +350,12 @@ impl<'a> Session<'a> {
             return -EINVAL;
         }
         let output = scan.iter().any(|c| c.output && test_bit(&m, c.number));
+        let lease = match self.hub.lease(self.sock.as_raw_fd()) {
+            Ok(l) => l,
+            Err(e) => return neg(&e),
+        };
         {
-            let mut b = self.shared.busy.lock().unwrap();
+            let mut b = self.hub.shared.busy.lock().unwrap();
             if b.contains_key(&devid) {
                 return -(libc::EBUSY as i64);
             }
@@ -306,17 +367,18 @@ impl<'a> Session<'a> {
             .collect();
         // TX keeps libiio's 4: they start out queued as zeros, so each one adds a block of TX latency
         let dflt = if output { crate::DEFAULT_KBUFS } else { crate::default_blocks(samples * ss) };
-        let kb = self.shared.kbufs.lock().unwrap().get(&devid).copied().unwrap_or(dflt);
+        let kb = self.hub.shared.kbufs.lock().unwrap().get(&devid).copied().unwrap_or(dflt);
         match BlockBuf::open(&devid, &en, samples, ss, kb, output, cyclic) {
-            Ok(buf) => {
+            Ok(mut buf) => {
+                buf.epoch = lease.epoch;
                 if output {
                     crate::tx_thread_rt();
                 }
-                self.opened.insert(devid, Opened { mask: m, sample_size: ss, output, cyclic, cyclic_pushed: false, buf });
+                self.opened.insert(devid, Opened { mask: m, sample_size: ss, output, cyclic, cyclic_pushed: false, buf, _lease: lease });
                 0
             }
             Err(e) => {
-                self.shared.busy.lock().unwrap().remove(&devid);
+                self.hub.shared.busy.lock().unwrap().remove(&devid);
                 neg(&e)
             }
         }
@@ -332,12 +394,12 @@ impl<'a> Session<'a> {
     }
 
     /// Look up an opened device for READBUF/WRITEBUF: Err(reply) if it cannot be used.
-    fn rw_target(&self, word: &str, nb: usize, want_output: bool) -> Result<(String, usize), i64> {
-        let d = self.iio.find_dev(word);
+    fn rw_target(&self, iio: &Iio, word: &str, nb: usize, want_output: bool) -> Result<(String, usize), i64> {
+        let d = iio.find_dev(word);
         if d.is_null() {
             return Err(-(libc::ENODEV as i64));
         }
-        let devid = self.iio.dev_id(d);
+        let devid = iio.dev_id(d);
         match self.opened.get(&devid) {
             None => Err(-(libc::EBADF as i64)),
             Some(o) if o.output != want_output => Err(-(libc::EBADF as i64)),
@@ -346,8 +408,8 @@ impl<'a> Session<'a> {
         }
     }
 
-    fn readbuf(&mut self, word: &str, nb: usize) -> io::Result<()> {
-        let (devid, ss) = match self.rw_target(word, nb, false) {
+    fn readbuf(&mut self, target: Result<(String, usize), i64>, nb: usize) -> io::Result<()> {
+        let (devid, ss) = match target {
             Ok(v) => v,
             Err(r) => {
                 self.val(r);
@@ -387,8 +449,8 @@ impl<'a> Session<'a> {
         Ok(())
     }
 
-    fn writebuf(&mut self, word: &str, nb: usize) -> io::Result<()> {
-        let (devid, ss) = match self.rw_target(word, nb, true) {
+    fn writebuf(&mut self, target: Result<(String, usize), i64>, nb: usize) -> io::Result<()> {
+        let (devid, ss) = match target {
             Ok(v) => v,
             Err(r) => {
                 self.val(r);
@@ -443,8 +505,7 @@ impl<'a> Session<'a> {
     }
 
     // READ dev [attr] | dev DEBUG [attr] | dev BUFFER [attr] | dev INPUT|OUTPUT chn [attr]
-    fn read_attr(&mut self, a: &[&str]) -> io::Result<()> {
-        let iio = self.iio;
+    fn read_attr(&mut self, iio: &Iio, a: &[&str]) -> io::Result<()> {
         let d = iio.find_dev(a[0]);
         let kw = |s: &str, k: &str| s == k || s == k.to_ascii_lowercase();
         let cs = |s: Option<&&str>| s.map(|s| CString::new(*s).unwrap_or_default());
@@ -490,8 +551,7 @@ impl<'a> Session<'a> {
     }
 
     // WRITE dev [attr] len | dev DEBUG [attr] len | dev BUFFER [attr] len | dev INPUT|OUTPUT chn [attr] len
-    fn write_attr(&mut self, a: &[&str]) -> io::Result<()> {
-        let iio = self.iio;
+    fn write_attr(&mut self, iio: &Iio, a: &[&str]) -> io::Result<()> {
         let d = iio.find_dev(a[0]);
         let kw = |s: &str, k: &str| s == k || s == k.to_ascii_lowercase();
         let len: usize = a[a.len() - 1].parse().unwrap_or(0);

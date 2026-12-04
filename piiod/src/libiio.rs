@@ -43,6 +43,8 @@ macro_rules! api {
 
 api! {
     iio_create_local_context: fn() -> *mut Ctx;
+    iio_context_destroy: fn(*mut Ctx) -> ();
+    iio_context_get_devices_count: fn(*const Ctx) -> c_uint;
     iio_context_get_xml: fn(*const Ctx) -> *const c_char;
     iio_context_find_device: fn(*const Ctx, *const c_char) -> *mut Dev;
     iio_device_get_id: fn(*const Dev) -> *const c_char;
@@ -87,6 +89,13 @@ pub struct Iio {
 unsafe impl Send for Iio {}
 unsafe impl Sync for Iio {}
 
+// Reached only when the last Arc is gone (see ctl.rs), so nothing can still hold a device or channel pointer.
+impl Drop for Iio {
+    fn drop(&mut self) {
+        unsafe { (self.api.iio_context_destroy)(self.ctx) };
+    }
+}
+
 fn cstr(p: *const c_char) -> String {
     if p.is_null() { String::new() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned() }
 }
@@ -110,6 +119,10 @@ impl Iio {
         // iiod: "%u.%u.%-7.7s\n"
         let version = format!("{maj}.{min}.{:<7.7}\n", cstr(git.as_ptr()));
         Ok(Iio { api, ctx, xml, version })
+    }
+
+    pub fn ndevices(&self) -> u32 {
+        unsafe { (self.api.iio_context_get_devices_count)(self.ctx) }
     }
 
     /// iiod's lexer: iio_context_find_device (id, label or name).

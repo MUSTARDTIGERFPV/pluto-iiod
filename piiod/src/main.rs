@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //! piiod - a drop-in replacement for iiod 0.26's network side on the PlutoSky, plus a fast streaming mode.
 //!
-//!   piiod [-p PORT] [-f FAST_PORT] [-c CPU]
+//!   piiod [-p PORT] [-f FAST_PORT] [-c CPU] [-C CTL_SOCKET|none]
 //!
 //! Port 30431 (default) speaks the libiio 0.x protocol (see compat.rs). USB (FunctionFS) stays with stock iiod,
 //! which can keep running next to it on another port: `iiod -D -n 3 -F /dev/iio_ffs -p 30430`.
 mod blockbuf;
 mod compat;
+mod ctl;
 mod fast;
 mod libiio;
 
@@ -70,28 +71,38 @@ fn main() {
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_IGN) };
     sane_sched();
     pin(cpu);
-    let iio: &'static libiio::Iio = Box::leak(Box::new(libiio::Iio::open().expect("libiio local context")));
-    let shared: &'static compat::Shared = Box::leak(Box::default());
+    let ctl_path = args.iter().position(|a| a == "-C").and_then(|i| args.get(i + 1)).map_or("/run/piiod.ctl", |s| s.as_str());
+    let iio = libiio::Iio::open().expect("libiio local context");
+    eprintln!("piiod: libiio {} context, {} bytes of XML", iio.version.trim(), iio.xml.len());
+    let hub: &'static ctl::Hub = Box::leak(Box::new(ctl::Hub::new(iio)));
     let fport = opt("-f", port as i64 + 2) as u16;
     let ls = TcpListener::bind(("0.0.0.0", port)).expect("bind");
     let fl = TcpListener::bind(("0.0.0.0", fport)).expect("bind fast port");
     FAST_PORT.store(fport, Ordering::Relaxed);
-    eprintln!("piiod: libiio {} context, {} bytes of XML, iiod protocol on :{port}, fast streams on :{fport}", iio.version.trim(), iio.xml.len());
+    eprintln!("piiod: iiod protocol on :{port}, fast streams on :{fport}");
+    if ctl_path != "none" {
+        match ctl::serve(hub, ctl_path) {
+            Ok(()) => eprintln!("piiod: control socket {ctl_path}"),
+            Err(e) => eprintln!("piiod: no control socket {ctl_path}: {e}"),
+        }
+    }
     static NEXT: AtomicU64 = AtomicU64::new(1);
     std::thread::spawn(move || {
         for s in fl.incoming().flatten() {
             let id = NEXT.fetch_add(1, Ordering::Relaxed);
             std::thread::spawn(move || {
+                let _c = hub.client();
                 pin(cpu);
-                fast::session(iio, shared, id, s);
+                fast::session(hub, id, s);
             });
         }
     });
     for s in ls.incoming().flatten() {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
+            let _c = hub.client();
             pin(cpu);
-            compat::Session::new(iio, shared, id, s).run();
+            compat::Session::new(hub, id, s).run();
         });
     }
 }
