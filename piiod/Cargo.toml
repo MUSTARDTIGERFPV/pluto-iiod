@@ -1,0 +1,10 @@
+[package]
+name = "piiod"
+version = "0.1.0"
+edition = "2024"
+description = "iiod (libiio 0.x) replacement and fast IQ streaming daemon for the PlutoSky / Zynq AD9361 boards"
+license = "GPL-2.0-only"
+repository = "https://github.com/MUSTARDTIGERFPV/pluto-iiod"
+
+[dependencies]
+libc = "0.2.191"

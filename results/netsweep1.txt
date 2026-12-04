@@ -1,0 +1,24 @@
+tcp/65536   30.01 MB/s  thread  36.4%  cpu0 busy  59.3% (u 4.6 s21.4 si33.3)  cpu1 busy  48.3% (u10.6 s37.3 si 0.4)  eth 1831 irq/s
+tcpzc/65536   30.01 MB/s  thread  30.9%  cpu0 busy  69.0% (u 5.2 s20.4 si43.4)  cpu1 busy  57.2% (u14.0 s42.6 si 0.6)  eth 1598 irq/s
+udp/1472   30.00 MB/s  thread  60.6%  cpu0 busy  60.4% (u 5.8 s45.4 si 9.2)  cpu1 busy  46.7% (u11.4 s35.3 si 0.0)  eth 20369 irq/s
+udpgso/64768   29.99 MB/s  thread  26.6%  cpu0 busy  48.4% (u 9.6 s33.4 si 5.4)  cpu1 busy  45.8% (u11.0 s34.6 si 0.2)  eth 1600 irq/s
+tcp/65536   55.24 MB/s  thread  79.9%  cpu0 busy  99.2% (u 1.7 s37.6 si59.8)  cpu1 busy  61.9% (u16.1 s45.1 si 0.8)  eth 3478 irq/s
+tcpzc/65536   54.38 MB/s  thread  71.2%  cpu0 busy  93.8% (u 2.6 s27.4 si63.8)  cpu1 busy  75.4% (u12.6 s60.9 si 2.0)  eth 2783 irq/s
+udp/1472   56.26 MB/s  thread  93.9%  cpu0 busy  90.6% (u10.6 s62.3 si17.6)  cpu1 busy  67.5% (u 9.4 s57.9 si 0.2)  eth 38143 irq/s
+udpgso/64768   60.01 MB/s  thread  50.0%  cpu0 busy  53.9% (u 7.6 s35.5 si10.8)  cpu1 busy  54.5% (u 8.6 s45.5 si 0.4)  eth 2733 irq/s
+tcp/65536   58.13 MB/s  thread  74.3%  cpu0 busy  99.8% (u 1.4 s27.3 si71.1)  cpu1 busy  72.7% (u16.2 s55.5 si 1.0)  eth 3015 irq/s
+tcpzc/65536   54.73 MB/s  thread  72.2%  cpu0 busy  97.6% (u 2.4 s29.6 si65.6)  cpu1 busy  77.2% (u12.8 s62.9 si 1.4)  eth 2815 irq/s
+udp/1472   52.62 MB/s  thread  93.7%  cpu0 busy  96.8% (u 8.8 s67.7 si20.4)  cpu1 busy  66.9% (u12.6 s54.1 si 0.2)  eth 35663 irq/s
+udpgso/64768  102.07 MB/s  thread  89.3%  cpu0 busy  99.6% (u 5.4 s59.6 si34.6)  cpu1 busy  64.4% (u15.2 s48.8 si 0.4)  eth 3190 irq/s
+tcp        30.01 MB/s  thread  15.4%  cpu0 busy  70.0% (u 6.8 s18.4 si44.8)  cpu1 busy  46.5% (u12.2 s33.9 si 0.4)  eth 1102 irq/s
+  3173 recv calls, 47294 bytes/call
+udp        29.23 MB/s  thread  48.2%  cpu0 busy  83.6% (u 4.2 s17.2 si62.2)  cpu1 busy  62.9% (u17.2 s45.3 si 0.4)  eth 2077 irq/s
+  99307 recv calls, 1472 bytes/call
+udpgro     30.02 MB/s  thread  37.8%  cpu0 busy  81.0% (u 5.8 s18.6 si56.6)  cpu1 busy  45.0% (u11.2 s33.4 si 0.4)  eth 234 irq/s
+  30773 recv calls, 4878 bytes/call
+tcp        53.06 MB/s  thread  41.7%  cpu0 busy  92.4% (u 0.6 s14.8 si77.0)  cpu1 busy  63.5% (u18.4 s44.5 si 0.6)  eth 948 irq/s
+  2854 recv calls, 93115 bytes/call
+udp        39.67 MB/s  thread  63.5%  cpu0 busy 100.0% (u 1.0 s 9.0 si90.0)  cpu1 busy  66.2% (u17.8 s48.0 si 0.4)  eth 1 irq/s
+  134803 recv calls, 1472 bytes/call
+udpgro     35.67 MB/s  thread  39.7%  cpu0 busy  88.6% (u 0.6 s 3.5 si84.6)  cpu1 busy  65.6% (u18.1 s47.1 si 0.4)  eth 1 irq/s
+  3504 recv calls, 51009 bytes/call
