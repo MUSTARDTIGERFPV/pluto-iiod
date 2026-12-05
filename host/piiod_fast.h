@@ -103,22 +103,28 @@ static void piiod_count(piiod_stream* s, uint32_t f)
     s->dma_timeouts++;
 }
 
-/* status records on the control connection (UDP RX and TX), without blocking */
-static void piiod_poll_status(piiod_stream* s)
+/* status records on the control connection (UDP RX and TX), without blocking. Returns -1 on EOF/error. */
+static int piiod_poll_status(piiod_stream* s)
 {
   for (;;) {
 #ifdef _WIN32
     u_long avail = 0;
     ioctlsocket(s->ctl, FIONREAD, &avail);
+    if (avail < 16)
+      return 0;
 #else
-    int           avail = 0;
-    struct pollfd p     = {s->ctl, POLLIN, 0};
-    if (poll(&p, 1, 0) > 0 && (p.revents & POLLIN))
-      avail = 16;
+    struct pollfd p = {s->ctl, POLLIN, 0};
+    int           r = poll(&p, 1, 0);
+    if (r <= 0)
+      return 0;
+    if ((p.revents & (POLLHUP | POLLERR)) && !(p.revents & POLLIN))
+      return -1;
+    if (!(p.revents & POLLIN))
+      return 0;
 #endif
     uint8_t h[16];
-    if (avail < 16 || piiod_recv_all(s->ctl, h, 16))
-      return;
+    if (piiod_recv_all(s->ctl, h, 16))
+      return -1;
     piiod_count(s, piiod_le32(h + 4));
   }
 }
@@ -243,6 +249,20 @@ static piiod_ssize piiod_read_udp(piiod_stream* s, uint8_t* out, size_t len)
         return (piiod_ssize)ready;
       }
     }
+#ifndef _WIN32
+    struct pollfd pf[2] = {{s->udp, POLLIN, 0}, {s->ctl, POLLIN, 0}};
+    int           pr    = poll(pf, 2, 1000);
+    if (pr < 0)
+      return -1;
+    if (pr == 0)
+      continue;
+    if (pf[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+      if (piiod_poll_status(s) < 0)
+        return -1;
+    }
+    if (!(pf[0].revents & POLLIN))
+      continue;
+#endif
     int n = recv(s->udp, (char*)d, sizeof d, 0);
     if (n < (int)PIIOD_HDR) {
 #ifdef _WIN32
