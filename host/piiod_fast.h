@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+// SPDX-License-Identifier: GPL-2.0-only OR AGPL-3.0-or-later
 /* piiod_fast.h - single-header client for piiod's fast streaming mode (see piiod/src/fast.rs for the protocol).
  *
  *   #define PIIOD_FAST_IMPL in one .c file before including it.  Linux, macOS and Windows (link ws2_32).
