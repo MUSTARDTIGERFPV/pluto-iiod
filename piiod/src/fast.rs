@@ -221,17 +221,18 @@ fn rx_tcp(buf: &BlockBuf, sock: &mut TcpStream, xrun: &Xrun, status: Duration) -
 /// One block out as UDP GSO sends: up to GSO_SEGS segments of [16-byte header | 1456 bytes] per sendmsg.
 fn send_block_udp(ufd: i32, data: &[u8], off: u64, flags: u32) -> io::Result<()> {
     let mut hdrs = [[0u8; HDR]; GSO_SEGS];
-    let mut iov: Vec<libc::iovec> = Vec::with_capacity(2 * GSO_SEGS);
+    let mut iov = [libc::iovec { iov_base: std::ptr::null_mut(), iov_len: 0 }; 2 * GSO_SEGS];
     let len = data.len();
     let mut pos = 0;
     while pos < len {
-        iov.clear();
         let mut n = 0;
+        let mut iov_n = 0;
         while n < GSO_SEGS && pos < len {
             let k = UDP_DATA.min(len - pos);
             hdrs[n] = hdr(flags, off + pos as u64);
-            iov.push(libc::iovec { iov_base: hdrs[n].as_ptr() as *mut c_void, iov_len: HDR });
-            iov.push(libc::iovec { iov_base: data[pos..].as_ptr() as *mut c_void, iov_len: k });
+            iov[iov_n] = libc::iovec { iov_base: hdrs[n].as_ptr() as *mut c_void, iov_len: HDR };
+            iov[iov_n + 1] = libc::iovec { iov_base: data[pos..].as_ptr() as *mut c_void, iov_len: k };
+            iov_n += 2;
             pos += k;
             n += 1;
             if k < UDP_DATA {
@@ -239,7 +240,7 @@ fn send_block_udp(ufd: i32, data: &[u8], off: u64, flags: u32) -> io::Result<()>
             }
         }
         let mh = libc::msghdr {
-            msg_name: std::ptr::null_mut(), msg_namelen: 0, msg_iov: iov.as_mut_ptr(), msg_iovlen: iov.len() as _,
+            msg_name: std::ptr::null_mut(), msg_namelen: 0, msg_iov: iov.as_mut_ptr(), msg_iovlen: iov_n as _,
             msg_control: std::ptr::null_mut(), msg_controllen: 0, msg_flags: 0,
         };
         loop {
@@ -272,29 +273,67 @@ fn udp_sender(to: SocketAddr) -> io::Result<std::net::UdpSocket> {
     Ok(u)
 }
 
+/// Shared work queue for multi-worker UDP RX: whichever core finishes a block first grabs the next one,
+/// naturally load-balancing around uneven IRQ/softirq load on cpu0 and bounding out-of-order skew to ~1 block.
+struct WorkQueue<T> {
+    state: std::sync::Mutex<(std::collections::VecDeque<T>, bool)>,
+    cv: std::sync::Condvar,
+}
+impl<T> WorkQueue<T> {
+    fn new() -> Self {
+        Self { state: std::sync::Mutex::new((std::collections::VecDeque::new(), false)), cv: std::sync::Condvar::new() }
+    }
+    fn push(&self, item: T) {
+        let mut g = self.state.lock().unwrap();
+        g.0.push_back(item);
+        self.cv.notify_one();
+    }
+    fn pop(&self) -> Option<T> {
+        let mut g = self.state.lock().unwrap();
+        loop {
+            if let Some(v) = g.0.pop_front() {
+                return Some(v);
+            }
+            if g.1 {
+                return None;
+            }
+            g = self.cv.wait(g).unwrap();
+        }
+    }
+    fn close(&self) {
+        let mut g = self.state.lock().unwrap();
+        g.1 = true;
+        self.cv.notify_all();
+    }
+}
+
 /// RX over UDP. With workers > 1 the sends (the expensive part: reading the uncached DMA block and the UDP/IP
-/// stack) are spread over sender threads pinned one per core; this thread only dequeues and hands out blocks.
-/// Blocks can leave out of order: every datagram carries its stream offset.
+/// stack) are spread over sender threads pinned one per core pulling from a shared queue; this thread only
+/// dequeues and hands out blocks. Blocks can leave out of order: every datagram carries its stream offset.
 fn rx_udp(
     buf: &BlockBuf, sock: &mut TcpStream, to: SocketAddr, xrun: &Xrun, status: Duration, workers: usize,
 ) -> io::Result<()> {
     let fd = sock.as_raw_fd();
     let failed = std::sync::atomic::AtomicBool::new(false);
+    let stopping = std::sync::atomic::AtomicBool::new(false);
+    let queue = WorkQueue::<(u32, usize, u64, u32)>::new();
     std::thread::scope(|s| -> io::Result<()> {
-        let mut lanes = Vec::new();
         let mut direct = None;
         if workers <= 1 {
             direct = Some(udp_sender(to)?);
         } else {
             for w in 0..workers {
                 let u = udp_sender(to)?;
-                let (tx, rx) = std::sync::mpsc::sync_channel::<(u32, usize, u64, u32)>(64);
-                lanes.push(tx);
                 let failed = &failed;
+                let stopping = &stopping;
+                let queue = &queue;
                 s.spawn(move || {
-                    crate::pin_thread((w % 2) as i32);
-                    for (id, len, off, flags) in rx {
-                        if send_block_udp(u.as_raw_fd(), buf.slice(id, len), off, flags).is_err() {
+                    // Put worker 0 on cpu 1 (typically less IRQ load) and worker 1 on cpu 0.
+                    crate::pin_thread((1 - (w % 2)) as i32);
+                    while let Some((id, len, off, flags)) = queue.pop() {
+                        if !stopping.load(std::sync::atomic::Ordering::Relaxed)
+                            && send_block_udp(u.as_raw_fd(), buf.slice(id, len), off, flags).is_err()
+                        {
                             failed.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
                         let _ = buf.enqueue(id, 0, false);
@@ -305,7 +344,6 @@ fn rx_udp(
         let mut off = 0u64;
         let mut next_status = Instant::now() + status;
         let mut flags = 0u32;
-        let mut k = 0usize;
         let r = loop {
             if failed.load(std::sync::atomic::Ordering::Relaxed) {
                 break Err(io::Error::other("UDP send failed"));
@@ -337,10 +375,9 @@ fn rx_udp(
                 if let Err(e) = r {
                     break Err(e);
                 }
-            } else if lanes[k % lanes.len()].send((b.id, len, off, flags)).is_err() {
-                break Err(io::Error::other("sender gone"));
+            } else {
+                queue.push((b.id, len, off, flags));
             }
-            k += 1;
             flags = 0;
             off += len as u64;
             // stop when the client hangs up the control connection
@@ -351,7 +388,8 @@ fn rx_udp(
                 break Ok(());
             }
         };
-        drop(lanes); // workers drain their queues, re-enqueue and exit
+        stopping.store(true, std::sync::atomic::Ordering::Relaxed);
+        queue.close(); // workers re-enqueue any remaining blocks and exit immediately
         r
     })
 }
